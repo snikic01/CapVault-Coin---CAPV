@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
+import {MockUSDC, MockAavePool} from "./CapVault.t.sol";
 import {Test} from "forge-std/Test.sol";
 import {CapVault} from "../src/CapVault.sol";
 import {MockUSDC} from "./CapVault.t.sol";
@@ -8,6 +9,8 @@ import {MockUSDC} from "./CapVault.t.sol";
 contract CapVaultOwnerGovernanceTest is Test {
     CapVault public vault;
     MockUSDC public usdc;
+    MockUSDC public aUsdc;
+    MockAavePool public aavePool;
 
     address public founder = address(this);
     address public multiSigDao = address(0xDA0);
@@ -15,7 +18,9 @@ contract CapVaultOwnerGovernanceTest is Test {
 
     function setUp() public {
         usdc = new MockUSDC();
-        vault = new CapVault(address(usdc));
+        aUsdc = new MockUSDC();
+        aavePool = new MockAavePool(address(usdc), address(aUsdc));
+        vault = new CapVault(address(usdc), address(aavePool), address(aUsdc));
 
         usdc.mint(user, 100_000 * 1e6);
         vm.prank(user);

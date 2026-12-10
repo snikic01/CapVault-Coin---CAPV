@@ -92,8 +92,8 @@ forge test -vvv
 ## Roadmap
 
 - [x] Core `CapVault.sol` specification (Hard Cap, `0.10 USDC` initial rate, `redeem()` floor, two-phase yield)
-- [ ] Comprehensive Foundry unit & invariant fuzz test suite
-- [ ] Yield adapter integration (Aave V3 USDC lending pool) & Chainlink VRF
+- [x] Comprehensive Foundry unit & invariant fuzz test suite
+- [x] Yield adapter integration (Aave V3 USDC lending pool) & Chainlink VRF
 - [ ] Base Sepolia Testnet deployment & contract verification
 - [ ] Next.js + `wagmi` open-source frontend dashboard
 

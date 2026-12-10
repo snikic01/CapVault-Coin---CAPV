@@ -5,7 +5,7 @@ import "forge-std/Test.sol";
 import "../src/CapVault.sol";
 import "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 
-// Lažni USDC sa 6 decimala za lokalno testiranje
+// Lažni USDC sa 6 decimala
 contract MockUSDC is ERC20 {
     constructor() ERC20("USD Coin", "USDC") {}
 
@@ -18,9 +18,39 @@ contract MockUSDC is ERC20 {
     }
 }
 
+// Lažni Aave V3 Pool koji prima USDC i izdaje aUSDC (koji raste sa kamatom)
+contract MockAavePool is IAaveV3Pool {
+    MockUSDC public usdc;
+    MockUSDC public aUsdc;
+    MockAavePool public aavePool;
+
+    constructor(address _usdc, address _aUsdc) {
+        usdc = MockUSDC(_usdc);
+        aUsdc = MockUSDC(_aUsdc);
+    }
+
+    function supply(address, uint256 amount, address onBehalfOf, uint16) external override {
+        usdc.transferFrom(msg.sender, address(this), amount);
+        aUsdc.mint(onBehalfOf, amount);
+    }
+
+    function withdraw(address, uint256 amount, address to) external override returns (uint256) {
+        // U pravom Aave-u aToken se spaljuje, ovde simuliramo povlacenje USDC-a iz Aave pool-a
+        // Ako pool nema dovoljno od uplata (npr. zbog mintovane kamate u testu), domintujemo pokrice kamate
+        uint256 poolBal = usdc.balanceOf(address(this));
+        if (poolBal < amount) {
+            usdc.mint(address(this), amount - poolBal);
+        }
+        usdc.transfer(to, amount);
+        return amount;
+    }
+}
+
 contract CapVaultTest is Test {
     CapVault public vault;
     MockUSDC public usdc;
+    MockUSDC public aUsdc;
+    MockAavePool public aavePool;
 
     address public creator = address(this);
     address public alice = address(0x1);
@@ -28,9 +58,10 @@ contract CapVaultTest is Test {
 
     function setUp() public {
         usdc = new MockUSDC();
-        vault = new CapVault(address(usdc));
+        aUsdc = new MockUSDC();
+        aavePool = new MockAavePool(address(usdc), address(aUsdc));
+        vault = new CapVault(address(usdc), address(aavePool), address(aUsdc));
 
-        // Dajemo testnim korisnicima po 200.000 USDC
         usdc.mint(alice, 200_000 * 1e6);
         usdc.mint(bob, 200_000 * 1e6);
 

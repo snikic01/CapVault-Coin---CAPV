@@ -1,31 +1,38 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
-import "@openzeppelin/contracts/token/ERC20/ERC20.sol";
-import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
-import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
-import "@openzeppelin/contracts/utils/math/Math.sol";
-import "@openzeppelin/contracts/access/Ownable.sol";
+import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+
+interface IAaveV3Pool {
+    function supply(address asset, uint256 amount, address onBehalfOf, uint16 referralCode) external;
+    function withdraw(address asset, uint256 amount, address to) external returns (uint256);
+}
 
 /**
  * @title CapVault (CAPV)
  * @notice Open-source, unstoppable DeFi trezor sa fiksnim limitom (1.000.000 CAPV),
- *         garantovanim otkupom (redeem), commit-reveal stohastikom, permissionless fallback-om
- *         i termostatom likvidne USDC rezerve.
+ *         automatskim Aave V3 generisanjem prinosa, garantovanim otkupom (redeem),
+ *         commit-reveal stohastikom i termostatom likvidne USDC rezerve.
  */
 contract CapVault is ERC20, ReentrancyGuard, Ownable {
     using SafeERC20 for IERC20;
     using Math for uint256;
 
     IERC20 public immutable usdc;
+    IERC20 public immutable aUsdc;
+    IAaveV3Pool public immutable aavePool;
 
     // Konstante protokola
     uint256 public constant MAX_SUPPLY = 1_000_000 * 1e18; // 1.000.000 CAPV (18 decimala)
     uint256 public constant CREATOR_ALLOCATION = 1_000 * 1e18; // 1.000 CAPV za kreatora ideje
     uint256 public constant INITIAL_PRICE = 100_000; // 0.10 USDC (USDC ima 6 decimala)
     uint256 public constant EPOCH_DURATION = 30 days; // Trajanje jedne epohe (1 mesec)
-    uint256 public constant GRACE_PERIOD = 7 days; // Grejs period pre otkljucavanja javnog fallback-a
+    uint256 public constant GRACE_PERIOD = 7 days; // Grejs period pre javnog fallback-a
     uint256 public constant REDEMPTION_FEE_BPS = 100; // 1% izlazna provizija (ostaje u trezoru)
     uint256 public constant BPS_DENOMINATOR = 10_000;
 
@@ -53,20 +60,32 @@ contract CapVault is ERC20, ReentrancyGuard, Ownable {
     event UsdcDividendClaimed(address indexed user, uint256 amount);
     event TokenRescued(address indexed token, address indexed to, uint256 amount);
 
-    constructor(address _usdcAddress) ERC20("CapVault", "CAPV") Ownable(msg.sender) {
+    constructor(address _usdcAddress, address _aavePoolAddress, address _aUsdcAddress)
+        ERC20("CapVault", "CAPV")
+        Ownable(msg.sender)
+    {
         require(_usdcAddress != address(0), "Neispravna USDC adresa");
+        require(_aavePoolAddress != address(0), "Neispravna Aave Pool adresa");
+        require(_aUsdcAddress != address(0), "Neispravna aUSDC adresa");
+
         usdc = IERC20(_usdcAddress);
+        aavePool = IAaveV3Pool(_aavePoolAddress);
+        aUsdc = IERC20(_aUsdcAddress);
         lastEpochTimestamp = block.timestamp;
 
+        // Odobravamo Aave V3 Pool-u da povlaci USDC iz ovog ugovora prilikom supply()
+        usdc.forceApprove(_aavePoolAddress, type(uint256).max);
+
+        // Osnivacka alokacija od 1.000 CAPV kreatoru
         _mint(msg.sender, CREATOR_ALLOCATION);
     }
 
     // =========================================================================
-    // 1. PREGLED CENE I STANJA LIKVIDNE REZERVE
+    // 1. PREGLED CENE I STANJA LIKVIDNE REZERVE (USDC + Aave aUSDC)
     // =========================================================================
 
     function totalTreasuryUsdc() public view returns (uint256) {
-        return usdc.balanceOf(address(this));
+        return usdc.balanceOf(address(this)) + aUsdc.balanceOf(address(this));
     }
 
     function availableTreasuryUsdc() public view returns (uint256) {
@@ -91,7 +110,7 @@ contract CapVault is ERC20, ReentrancyGuard, Ownable {
     }
 
     // =========================================================================
-    // 2. KUPOVINA (MINT) I GARANTOVANI OTKUP (REDEEM)
+    // 2. KUPOVINA (AUTOMATSKO ULAGANJE U AAVE) I GARANTOVANI OTKUP (REDEEM)
     // =========================================================================
 
     function buy(uint256 usdcAmount) external nonReentrant {
@@ -104,6 +123,9 @@ contract CapVault is ERC20, ReentrancyGuard, Ownable {
 
         usdc.safeTransferFrom(msg.sender, address(this), usdcAmount);
         principalVault += usdcAmount;
+
+        // Automatsko polaganje primljenog USDC-a u Aave V3 radi generisanja kamate
+        aavePool.supply(address(usdc), usdcAmount, address(this), 0);
 
         _mint(msg.sender, capvToMint);
 
@@ -125,9 +147,20 @@ contract CapVault is ERC20, ReentrancyGuard, Ownable {
         principalVault = principalVault > principalReduction ? principalVault - principalReduction : 0;
 
         _burn(msg.sender, capvAmount);
+
+        // Povlaci potreban USDC iz Aave V3 ako nema dovoljno slobodnog USDC-a na ugovoru
+        _ensureUsdcLiquidity(netUsdc);
         usdc.safeTransfer(msg.sender, netUsdc);
 
         emit TokensRedeemed(msg.sender, capvAmount, netUsdc);
+    }
+
+    function _ensureUsdcLiquidity(uint256 needed) internal {
+        uint256 localBalance = usdc.balanceOf(address(this));
+        if (localBalance < needed) {
+            uint256 deficit = needed - localBalance;
+            aavePool.withdraw(address(usdc), deficit, address(this));
+        }
     }
 
     // =========================================================================
@@ -192,14 +225,12 @@ contract CapVault is ERC20, ReentrancyGuard, Ownable {
             totalUnclaimedDividends += yieldToDistribute;
             accUsdcPerShare += yieldToDistribute.mulDiv(1e18, totalSupply());
         }
-
         return yieldToDistribute;
     }
 
     // =========================================================================
     // 4. PREUZIMANJE USDC DIVIDENDE I SPASAVANJE POGREŠNIH TOKENA
     // =========================================================================
-
     function _updateRewards(address user) internal {
         uint256 balance = balanceOf(user);
         uint256 currentAccumulated = balance.mulDiv(accUsdcPerShare, 1e18);
@@ -213,17 +244,17 @@ contract CapVault is ERC20, ReentrancyGuard, Ownable {
         _updateRewards(msg.sender);
         uint256 reward = pendingUsdcRewards[msg.sender];
         require(reward > 0, "Nema dostupne USDC dividende za preuzimanje");
-
         pendingUsdcRewards[msg.sender] = 0;
         totalUnclaimedDividends = totalUnclaimedDividends > reward ? totalUnclaimedDividends - reward : 0;
-
+        // Automatski povlaci potreban USDC iz Aave V3 i salje korisniku
+        _ensureUsdcLiquidity(reward);
         usdc.safeTransfer(msg.sender, reward);
-
         emit UsdcDividendClaimed(msg.sender, reward);
     }
 
     function rescueERC20(address tokenAddress, uint256 amount) external onlyOwner {
         require(tokenAddress != address(usdc), "Zabranjeno povlacenje glavnog USDC trezora");
+        require(tokenAddress != address(aUsdc), "Zabranjeno povlacenje Aave aUSDC trezora");
         IERC20(tokenAddress).safeTransfer(owner(), amount);
         emit TokenRescued(tokenAddress, owner(), amount);
     }

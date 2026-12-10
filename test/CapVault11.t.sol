@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
+import {MockUSDC, MockAavePool} from "./CapVault.t.sol";
 import {Test, console} from "forge-std/Test.sol";
 import {CapVault} from "../src/CapVault.sol";
 import {MockUSDC} from "./CapVault.t.sol";
@@ -8,13 +9,17 @@ import {MockUSDC} from "./CapVault.t.sol";
 contract CapVaultCreatorAllocationImpactTest is Test {
     CapVault public vault;
     MockUSDC public usdc;
+    MockUSDC public aUsdc;
+    MockAavePool public aavePool;
 
     address public creator = address(this);
     address public investor = address(0xA11CE);
 
     function setUp() public {
         usdc = new MockUSDC();
-        vault = new CapVault(address(usdc));
+        aUsdc = new MockUSDC();
+        aavePool = new MockAavePool(address(usdc), address(aUsdc));
+        vault = new CapVault(address(usdc), address(aavePool), address(aUsdc));
 
         usdc.mint(investor, 200_000 * 1e6);
         vm.prank(investor);
