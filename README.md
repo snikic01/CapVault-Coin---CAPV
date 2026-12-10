@@ -119,7 +119,8 @@ forge test --no-match-contract "Invariant|TenMillion" -vvv
 - [x] Comprehensive Foundry unit & stateful invariant fuzz test suite (37 tests across 13 suites, 100% statement coverage)
 - [x] Autonomous Aave V3 USDC yield adapter & permissionless `fallbackRollEpoch()` engine
 - [x] Base Sepolia Testnet deployment (`0x186fA03341a653254C774F15386dAfE55fDf0AC1`)
-- [ ] Public contract verification on BaseScan (`forge verify-contract`)
+- [x] Public contract verification on BaseScan & Sourcify
+
 - [ ] Next.js + `wagmi` open-source frontend dashboard
 
 ---
