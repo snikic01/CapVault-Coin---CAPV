@@ -45,6 +45,8 @@ contract CapVaultTest is Test {
         assertEq(vault.balanceOf(creator), 1_000 * 1e18);
         assertEq(vault.totalSupply(), 1_000 * 1e18);
         assertEq(vault.getCurrentPrice(), 100_000); // 0.10 USDC
+        assertEq(vault.totalTreasuryUsdc(), 0);
+        assertEq(vault.getLiquidBuffer(), 0);
     }
 
     function testBuyAndRedeemFloor() public {
