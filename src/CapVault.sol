@@ -10,8 +10,9 @@ import "@openzeppelin/contracts/access/Ownable.sol";
 
 /**
  * @title CapVault (CAPV)
- * @notice Open-source DeFi trezor sa fiksnim limitom ponude (1.000.000 CAPV),
- *         garantovanim otkupom (redeem), commit-reveal stohastikom i termostatom likvidnosti.
+ * @notice Open-source, unstoppable DeFi trezor sa fiksnim limitom (1.000.000 CAPV),
+ *         garantovanim otkupom (redeem), commit-reveal stohastikom, permissionless fallback-om
+ *         i termostatom likvidne USDC rezerve.
  */
 contract CapVault is ERC20, ReentrancyGuard, Ownable {
     using SafeERC20 for IERC20;
@@ -24,6 +25,7 @@ contract CapVault is ERC20, ReentrancyGuard, Ownable {
     uint256 public constant CREATOR_ALLOCATION = 1_000 * 1e18;  // 1.000 CAPV za kreatora ideje
     uint256 public constant INITIAL_PRICE = 100_000;            // 0.10 USDC (USDC ima 6 decimala)
     uint256 public constant EPOCH_DURATION = 30 days;           // Trajanje jedne epohe (1 mesec)
+    uint256 public constant GRACE_PERIOD = 7 days;              // Grejs period pre otkljucavanja javnog fallback-a
     uint256 public constant REDEMPTION_FEE_BPS = 100;           // 1% izlazna provizija (ostaje u trezoru)
     uint256 public constant BPS_DENOMINATOR = 10_000;
 
@@ -44,7 +46,9 @@ contract CapVault is ERC20, ReentrancyGuard, Ownable {
     event TokensRedeemed(address indexed seller, uint256 capvBurned, uint256 usdcReturned);
     event SeedCommitted(uint256 indexed nextEpoch, bytes32 seedHash);
     event EpochRolled(uint256 indexed epoch, bool yieldActive, uint256 yieldDistributed);
+    event FallbackEpochRolled(uint256 indexed epoch, address indexed caller, bool yieldActive, uint256 yieldDistributed);
     event UsdcDividendClaimed(address indexed user, uint256 amount);
+    event TokenRescued(address indexed token, address indexed to, uint256 amount);
 
     constructor(address _usdcAddress) ERC20("CapVault", "CAPV") Ownable(msg.sender) {
         require(_usdcAddress != address(0), "Neispravna USDC adresa");
@@ -94,7 +98,6 @@ contract CapVault is ERC20, ReentrancyGuard, Ownable {
         usdc.safeTransferFrom(msg.sender, address(this), usdcAmount);
         principalVault += usdcAmount;
 
-        // _update automatski knjizi prethodne nagrade i azurira novi rewardDebt
         _mint(msg.sender, capvToMint);
 
         emit TokensPurchased(msg.sender, usdcAmount, capvToMint);
@@ -107,7 +110,6 @@ contract CapVault is ERC20, ReentrancyGuard, Ownable {
         uint256 supply = totalSupply();
         uint256 treasury = totalTreasuryUsdc();
 
-        // Puna 512-bitna preciznost bez gubitka pri deljenju
         uint256 grossUsdc = capvAmount.mulDiv(treasury, supply);
         uint256 fee = grossUsdc.mulDiv(REDEMPTION_FEE_BPS, BPS_DENOMINATOR);
         uint256 netUsdc = grossUsdc - fee;
@@ -115,7 +117,6 @@ contract CapVault is ERC20, ReentrancyGuard, Ownable {
         uint256 principalReduction = capvAmount.mulDiv(principalVault, supply);
         principalVault = principalVault > principalReduction ? principalVault - principalReduction : 0;
 
-        // _update automatski knjizi prethodne nagrade i azurira novi rewardDebt
         _burn(msg.sender, capvAmount);
         usdc.safeTransfer(msg.sender, netUsdc);
 
@@ -123,23 +124,16 @@ contract CapVault is ERC20, ReentrancyGuard, Ownable {
     }
 
     // =========================================================================
-    // 3. COMMIT-REVEAL STOHASTIČKA EPOHA I TERMOSTAT LIKVIDNE REZERVE
+    // 3. COMMIT-REVEAL STOHASTIČKA EPOHA + PERMISSIONLESS FALLBACK
     // =========================================================================
 
-    /**
-     * @notice Zakljucava hes tajnog broja unapred (Commit faza) radi sprecavanja manipulacije
-     */
     function commitEpochSeed(bytes32 _seedHash) external onlyOwner {
         require(_seedHash != bytes32(0), "Hes ne moze biti prazan");
         committedSeedHash = _seedHash;
         emit SeedCommitted(currentEpoch + 1, _seedHash);
     }
 
-    /**
-     * @notice Otkriva tajni broj (Reveal faza), proverava likvidnu rezervu i odlucuje o kamati
-     */
     function rollEpoch(uint256 revealedSeed) external {
-        // 30-dnevni ciklus je tolerantan na minornu varijaciju vremena bloka od par sekundi
         // forge-lint: disable-next-line(block-timestamp)
         require(block.timestamp >= lastEpochTimestamp + EPOCH_DURATION, "Tekuca epoha jos traje");
         require(committedSeedHash != bytes32(0), "Seed nije unapred zakljucan");
@@ -149,36 +143,59 @@ contract CapVault is ERC20, ReentrancyGuard, Ownable {
         currentEpoch++;
         lastEpochTimestamp = block.timestamp;
 
-        // Nepredvidiva nasumicnost izvedena iz unapred zakljucanog seed-a i epohe
         uint256 roll = uint256(keccak256(abi.encodePacked(revealedSeed, currentEpoch))) % 100;
-        bool rngPassed = roll < 50;
+        uint256 distributed = _processEpochDistribution(roll < 50);
 
-        // Termostat likvidnosti: proverava da li ima viska USDC-a iznad glavnice (bar 2% rezerve)
+        emit EpochRolled(currentEpoch, isEpochYieldActive, distributed);
+    }
+
+    /**
+     * @notice Sigurnosni ventil (Unstoppable Fallback):
+     *         Ako vlasnik izgubi kljuc ili zakasni vise od 7 dana posle isteka epohe (37 dana ukupno),
+     *         bilo ko na mrezi moze da pokrene novu epohu kako sistem nikada ne bi stao.
+     */
+    function fallbackRollEpoch() external {
+        // forge-lint: disable-next-line(block-timestamp)
+        require(
+            block.timestamp >= lastEpochTimestamp + EPOCH_DURATION + GRACE_PERIOD,
+            "Grejs period vlasnika jos traje"
+        );
+
+        committedSeedHash = bytes32(0);
+        currentEpoch++;
+        lastEpochTimestamp = block.timestamp;
+
+        // Koristi hash prethodnog bloka kao izvor entropije kada vlasnik nije dostupan
+        // forge-lint: disable-next-line(weak-prng)
+        uint256 roll = uint256(keccak256(abi.encodePacked(blockhash(block.number - 1), currentEpoch))) % 100;
+        uint256 distributed = _processEpochDistribution(roll < 50);
+
+        emit FallbackEpochRolled(currentEpoch, msg.sender, isEpochYieldActive, distributed);
+    }
+
+    function _processEpochDistribution(bool rngPassed) internal returns (uint256) {
         uint256 buffer = getLiquidBuffer();
         uint256 minRequiredBuffer = principalVault.mulDiv(200, BPS_DENOMINATOR);
 
         if (!rngPassed || buffer <= minRequiredBuffer) {
             isEpochYieldActive = false;
-            emit EpochRolled(currentEpoch, false, 0);
-            return;
+            return 0;
         }
 
         isEpochYieldActive = true;
         uint256 yieldToDistribute = buffer / 2;
 
         if (totalSupply() < MAX_SUPPLY) {
-            // FAZA 1: Kamata povecava glavnicu/vrednost po tokenu
             principalVault += yieldToDistribute;
-            emit EpochRolled(currentEpoch, true, yieldToDistribute);
         } else {
-            // FAZA 2: Dostignut limit od 1.000.000 CAPV -> Cista USDC dividenda!
             accUsdcPerShare += yieldToDistribute.mulDiv(1e18, totalSupply());
-            emit EpochRolled(currentEpoch, true, yieldToDistribute);
         }
+
+        return yieldToDistribute;
     }
 
     // =========================================================================
-    // 4. PREUZIMANJE USDC DIVIDENDE (FAZA 2)
+    // 4. PREUZIMANJE USDC DIVIDENDE I SPASAVANJE POGREŠNIH TOKENA
     // =========================================================================
 
     function _updateRewards(address user) internal {
@@ -201,18 +218,24 @@ contract CapVault is ERC20, ReentrancyGuard, Ownable {
         emit UsdcDividendClaimed(msg.sender, reward);
     }
 
-    // Bezbednosni hook: knjizi stare nagrade pre promene balansa i zakljucava novi rewardDebt posle promene
-    function _update(address from, address to, uint256 value) internal override {
-        if (from != address(0)) _updateRewards(from);
-        if (to != address(0)) _updateRewards(to);
-
-        super._update(from, to, value);
-
-        if (from != address(0)) {
-            userRewardDebt[from] = balanceOf(from).mulDiv(accUsdcPerShare, 1e18);
-        }
-        if (to != address(0)) {
-            userRewardDebt[to] = balanceOf(to).mulDiv(accUsdcPerShare, 1e18);
-        }
-    }
+    /**
+     * @notice Omogucava izvlacenje slucajno poslatih tudjih tokena, ali STROGO ZABRANJUJE
+     *         diranje osnovnog USDC trezora korisnika.
+     */
+    function rescueERC20(address tokenAddress, uint256 amount) external onlyOwner {
+require(tokenAddress != address(usdc), "Zabranjeno povlacenje glavnog USDC trezora");
+IERC20(tokenAddress).safeTransfer(owner(), amount);
+emit TokenRescued(tokenAddress, owner(), amount);
+}
+function _update(address from, address to, uint256 value) internal override {
+if (from != address(0)) _updateRewards(from);
+if (to != address(0)) _updateRewards(to);
+super._update(from, to, value);
+if (from != address(0)) {
+userRewardDebt[from] = balanceOf(from).mulDiv(accUsdcPerShare, 1e18);
+}
+if (to != address(0)) {
+userRewardDebt[to] = balanceOf(to).mulDiv(accUsdcPerShare, 1e18);
+}
+}
 }
