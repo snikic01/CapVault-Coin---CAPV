@@ -34,10 +34,10 @@ contract CapVaultStressTest is Test {
         vault.buy(1);
         assertEq(vault.balanceOf(alice), 1e13);
 
-        // Simuliramo ogroman rast cene trezora (10.000.000 USDC na 1.001 token)
-        usdc.mint(address(vault), 10_000_000 * 1e6);
+        // Simuliramo ekstremnu vrednost trezora (10^22 najmanjih jedinica USDC-a)
+        // gde cena 1 CAPV prelazi 10^18 wei USDC-a, pa 1 wei USDC-a daje 0 wei CAPV-a
+        usdc.mint(address(vault), 1e22);
 
-        // Sada 1 najmanja jedinica USDC-a ne moze da kupi ni 1 wei CAPV-a -> mora da revertuje
         vm.prank(bob);
         vm.expectRevert("Premali iznos za kupovinu");
         vault.buy(1);
@@ -64,10 +64,12 @@ contract CapVaultStressTest is Test {
 
         // Bob odmah radi redeem -> zadrzava svoj kapital (umanjen samo za 1% fee)
         uint256 bobUsdcBefore = usdc.balanceOf(bob);
-        vm.prank(bob);
-        vault.redeem(vault.balanceOf(bob));
-        uint256 bobUsdcAfter = usdc.balanceOf(bob);
+        uint256 bobCapvBalance = vault.balanceOf(bob);
 
+        vm.prank(bob);
+        vault.redeem(bobCapvBalance);
+
+        uint256 bobUsdcAfter = usdc.balanceOf(bob);
         assertGt(bobUsdcAfter - bobUsdcBefore, 9_800 * 1e6);
     }
 
@@ -94,7 +96,6 @@ contract CapVaultStressTest is Test {
     function testSolanaHighFrequencySpamAndBankRun() public {
         uint256 numUsers = 100;
 
-        // 1. 100 korisnika u istom bloku kupuje po 500 USDC
         for (uint256 i = 1; i <= numUsers; i++) {
             address user = address(uint160(1000 + i));
             usdc.mint(user, 500 * 1e6);
@@ -104,7 +105,6 @@ contract CapVaultStressTest is Test {
             vm.stopPrank();
         }
 
-        // 2. Prvih 99 korisnika panicno prodaje sve odjednom
         for (uint256 i = 1; i < numUsers; i++) {
             address user = address(uint160(1000 + i));
             uint256 bal = vault.balanceOf(user);
@@ -112,7 +112,6 @@ contract CapVaultStressTest is Test {
             vault.redeem(bal);
         }
 
-        // 3. 100-ti (poslednji) korisnik ostaje zasticen i dobija vise od pocetnog uloga
         address lastUser = address(uint160(1000 + numUsers));
         uint256 lastUserBal = vault.balanceOf(lastUser);
         uint256 usdcBefore = usdc.balanceOf(lastUser);
@@ -141,7 +140,6 @@ contract CapVaultStressTest is Test {
             usdc.mint(address(vault), yieldProfit);
         }
 
-        // INVARIJANTA: Ukupan USDC u trezoru UVEK mora biti >= glavnice
         assertGe(vault.totalTreasuryUsdc(), vault.principalVault());
     }
 }
