@@ -155,8 +155,8 @@ contract CapVault is ERC20, ReentrancyGuard, Ownable {
      *         bilo ko na mrezi moze da pokrene novu epohu kako sistem nikada ne bi stao.
      */
     function fallbackRollEpoch() external {
-        // forge-lint: disable-next-line(block-timestamp)
         require(
+            // forge-lint: disable-next-line(block-timestamp)
             block.timestamp >= lastEpochTimestamp + EPOCH_DURATION + GRACE_PERIOD,
             "Grejs period vlasnika jos traje"
         );
