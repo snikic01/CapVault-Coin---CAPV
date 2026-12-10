@@ -68,7 +68,7 @@ contract CapVaultExitFeeSnowballTest is Test {
      * Dokazuje da novac koji ostaje od izlaznih provizija ulazi u getLiquidBuffer()
      * i sam otkljucava isplatu kamate u narednoj epohi bez ikakvog spoljnog prinosa.
      */
-     /**
+    /**
      * @notice SINERGIJA PROVIZIJA I PRINOSA OTKLJUCAVA TERMOSTAT:
      * Sam prinos od 50 USDC na 10.000 USDC glavnice (0.5%) ne bi bio dovoljan za prag od 2%,
      * ali zajedno sa izlaznim provizijama kratkorocnih trgovaca probija prag od 2% i otkljucava kamatu!
