@@ -91,11 +91,10 @@ contract CapVault is ERC20, ReentrancyGuard, Ownable {
         require(capvToMint > 0, "Premali iznos za kupovinu");
         require(totalSupply() + capvToMint <= MAX_SUPPLY, "Dostignut maksimalan broj tokena (1M)");
 
-        _updateRewards(msg.sender);
-
         usdc.safeTransferFrom(msg.sender, address(this), usdcAmount);
         principalVault += usdcAmount;
 
+        // _update automatski knjizi prethodne nagrade i azurira novi rewardDebt
         _mint(msg.sender, capvToMint);
 
         emit TokensPurchased(msg.sender, usdcAmount, capvToMint);
@@ -104,8 +103,6 @@ contract CapVault is ERC20, ReentrancyGuard, Ownable {
     function redeem(uint256 capvAmount) external nonReentrant {
         require(capvAmount > 0, "Iznos mora biti veci od 0");
         require(balanceOf(msg.sender) >= capvAmount, "Nedovoljno CAPV tokena");
-
-        _updateRewards(msg.sender);
 
         uint256 supply = totalSupply();
         uint256 treasury = totalTreasuryUsdc();
@@ -118,6 +115,7 @@ contract CapVault is ERC20, ReentrancyGuard, Ownable {
         uint256 principalReduction = capvAmount.mulDiv(principalVault, supply);
         principalVault = principalVault > principalReduction ? principalVault - principalReduction : 0;
 
+        // _update automatski knjizi prethodne nagrade i azurira novi rewardDebt
         _burn(msg.sender, capvAmount);
         usdc.safeTransfer(msg.sender, netUsdc);
 
@@ -185,13 +183,11 @@ contract CapVault is ERC20, ReentrancyGuard, Ownable {
 
     function _updateRewards(address user) internal {
         uint256 balance = balanceOf(user);
-        if (balance > 0) {
-            uint256 accumulated = balance.mulDiv(accUsdcPerShare, 1e18);
-            if (accumulated > userRewardDebt[user]) {
-                pendingUsdcRewards[user] += accumulated - userRewardDebt[user];
-            }
+        uint256 currentAccumulated = balance.mulDiv(accUsdcPerShare, 1e18);
+        if (currentAccumulated > userRewardDebt[user]) {
+            pendingUsdcRewards[user] += currentAccumulated - userRewardDebt[user];
         }
-        userRewardDebt[user] = balance.mulDiv(accUsdcPerShare, 1e18);
+        userRewardDebt[user] = currentAccumulated;
     }
 
     function claimUsdcDividend() external nonReentrant {
@@ -205,9 +201,18 @@ contract CapVault is ERC20, ReentrancyGuard, Ownable {
         emit UsdcDividendClaimed(msg.sender, reward);
     }
 
+    // Bezbednosni hook: knjizi stare nagrade pre promene balansa i zakljucava novi rewardDebt posle promene
     function _update(address from, address to, uint256 value) internal override {
         if (from != address(0)) _updateRewards(from);
         if (to != address(0)) _updateRewards(to);
+
         super._update(from, to, value);
+
+        if (from != address(0)) {
+            userRewardDebt[from] = balanceOf(from).mulDiv(accUsdcPerShare, 1e18);
+        }
+        if (to != address(0)) {
+            userRewardDebt[to] = balanceOf(to).mulDiv(accUsdcPerShare, 1e18);
+        }
     }
 }
