@@ -1,31 +1,27 @@
 "use client";
 
 import { useState, useEffect, useCallback } from "react";
-import { createWalletClient, custom, formatUnits, parseUnits } from "viem";
-import { baseSepolia } from "viem/chains";
+import { formatUnits, parseUnits } from "viem";
+import {
+  useAccount,
+  useConnect,
+  useDisconnect,
+  useSwitchChain,
+  useWriteContract,
+  useWaitForTransactionReceipt,
+} from "wagmi";
 import {
   CAPVAULT_ADDRESS,
   CAPVAULT_ABI,
   TESTNET_USDC_ADDRESS,
   ERC20_ABI,
+  BASE_SEPOLIA_CHAIN_ID,
   EXPLORER_URL,
   publicClient,
 } from "@/lib/capvault";
 
-interface Eip1193Provider {
-  request: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
-  on?: (event: string, listener: (...args: unknown[]) => void) => void;
-  removeListener?: (event: string, listener: (...args: unknown[]) => void) => void;
-}
-
-declare global {
-  interface Window {
-    ethereum?: Eip1193Provider;
-  }
-}
-
-const BASE_SEPOLIA_HEX = "0x14a34"; // 84532
-const CAP_SUPPLY = 1_000_000n * 10n ** 18n;
+const MAX_SUPPLY = 1_000_000n * 10n ** 18n;
+const ONE_E18 = 10n ** 18n;
 
 function safeParseUnits(value: string, decimals: number): bigint | null {
   const trimmed = value.trim();
@@ -47,11 +43,26 @@ function formatAmount(raw: bigint, decimals: number, fractionDigits = 2): string
 }
 
 export default function CapVaultDashboard() {
-  const [account, setAccount] = useState<`0x${string}` | null>(null);
-  const [price, setPrice] = useState<bigint>(100000n);
+  const { address: account, chainId, isConnected } = useAccount();
+  const { connect, connectors, isPending: isConnecting } = useConnect();
+  const { disconnect } = useDisconnect();
+  const { switchChainAsync } = useSwitchChain();
+  const {
+    writeContractAsync,
+    data: txHash,
+    isPending: isWriting,
+    reset: resetTx,
+  } = useWriteContract();
+
+  const { isLoading: isConfirming, isSuccess: isConfirmed } =
+    useWaitForTransactionReceipt({
+      hash: txHash,
+    });
+
+  const [price, setPrice] = useState<bigint>(100_000n);
   const [treasury, setTreasury] = useState<bigint>(0n);
   const [buffer, setBuffer] = useState<bigint>(0n);
-  const [supply, setSupply] = useState<bigint>(1000n * 10n ** 18n);
+  const [supply, setSupply] = useState<bigint>(1_000n * ONE_E18);
   const [epoch, setEpoch] = useState<bigint>(0n);
 
   const [userCapv, setUserCapv] = useState<bigint>(0n);
@@ -61,8 +72,8 @@ export default function CapVaultDashboard() {
   const [buyInput, setBuyInput] = useState("");
   const [redeemInput, setRedeemInput] = useState("");
   const [status, setStatus] = useState<string>("");
-  const [txHash, setTxHash] = useState<string>("");
-  const [loading, setLoading] = useState(false);
+
+  const isBusy = isConnecting || isWriting || isConfirming;
 
   const loadProtocolData = useCallback(async () => {
     try {
@@ -125,6 +136,10 @@ export default function CapVaultDashboard() {
         setUserCapv(capvBal);
         setUserUsdc(usdcBal);
         setAllowance(allow);
+      } else {
+        setUserCapv(0n);
+        setUserUsdc(0n);
+        setAllowance(0n);
       }
     } catch (err) {
       console.error("Read error:", err);
@@ -137,128 +152,79 @@ export default function CapVaultDashboard() {
   }, [loadProtocolData]);
 
   useEffect(() => {
-    const provider = window.ethereum;
-    if (!provider?.on) return;
-
-    const handleAccountsChanged = (...args: unknown[]) => {
-      const accounts = args[0] as string[] | undefined;
-      if (!accounts || accounts.length === 0) {
-        setAccount(null);
-      } else {
-        setAccount(accounts[0] as `0x${string}`);
-      }
-    };
-
-    const handleChainChanged = (...args: unknown[]) => {
-      const chainId = args[0] as string | undefined;
-      if (chainId && chainId.toLowerCase() !== BASE_SEPOLIA_HEX) {
-        setStatus("Please switch your wallet network to Base Sepolia.");
-      } else {
-        setStatus("");
-        loadProtocolData();
-      }
-    };
-
-    provider.on("accountsChanged", handleAccountsChanged);
-    provider.on("chainChanged", handleChainChanged);
-
-    return () => {
-      provider.removeListener?.("accountsChanged", handleAccountsChanged);
-      provider.removeListener?.("chainChanged", handleChainChanged);
-    };
-  }, [loadProtocolData]);
-
-  const ensureBaseSepolia = async (provider: Eip1193Provider) => {
-    const currentChainId = (await provider.request({
-      method: "eth_chainId",
-    })) as string;
-
-    if (currentChainId?.toLowerCase() !== BASE_SEPOLIA_HEX) {
-      await provider.request({
-        method: "wallet_switchEthereumChain",
-        params: [{ chainId: BASE_SEPOLIA_HEX }],
-      });
+    if (isConfirmed) {
+      setStatus("Transaction confirmed on Base Sepolia!");
+      loadProtocolData();
     }
-  };
+  }, [isConfirmed, loadProtocolData]);
 
-  const connectWallet = async () => {
-    if (!window.ethereum) {
-      setStatus("Please install MetaMask or Rabby Wallet extension.");
+  const handleConnect = () => {
+    const connector = connectors[0];
+    if (!connector) {
+      setStatus("No wallet connector found. Install MetaMask or Rabby.");
       return;
     }
-    try {
-      const accounts = (await window.ethereum.request({
-        method: "eth_requestAccounts",
-      })) as string[];
-
-      if (!accounts || accounts.length === 0) {
-        setStatus("No wallet account selected.");
-        return;
+    setStatus("");
+    connect(
+      { connector },
+      {
+        onError: (err) => {
+          setStatus(err.message || "Wallet connection failed.");
+        },
       }
-
-      await ensureBaseSepolia(window.ethereum);
-      setAccount(accounts[0] as `0x${string}`);
-      setStatus("");
-    } catch (err: unknown) {
-      const error = err as { shortMessage?: string; message?: string };
-      setStatus(error?.shortMessage || error?.message || "Wallet connection failed");
-    }
+    );
   };
-
-  const getWalletClient = () => {
-    if (!window.ethereum) {
-      throw new Error("Wallet provider not found");
-    }
-    return createWalletClient({
-      chain: baseSepolia,
-      transport: custom(window.ethereum),
-    });
-  };
-
-  const parsedBuyUsdc = safeParseUnits(buyInput, 6);
-  const parsedRedeemCapv = safeParseUnits(redeemInput, 18);
-
-  const hasEnoughUsdc = parsedBuyUsdc !== null && userUsdc >= parsedBuyUsdc;
-  const needsApproval =
-    parsedBuyUsdc !== null && parsedBuyUsdc > 0n && allowance < parsedBuyUsdc;
-  const hasEnoughCapv = parsedRedeemCapv !== null && userCapv >= parsedRedeemCapv;
 
   const executeTx = async (
     label: string,
-    fn: () => Promise<`0x${string}`>,
-    onSuccess?: () => void
+    sendFn: () => Promise<`0x${string}`>,
+    onSubmitted?: () => void
   ) => {
-    if (!window.ethereum) {
-      setStatus("Wallet provider not found.");
+    if (!account) {
+      setStatus("Connect your wallet first.");
       return;
     }
 
-    setLoading(true);
-    setTxHash("");
-    setStatus(`${label} — confirm in wallet...`);
+    resetTx();
+    setStatus(`${label} — checking network & waiting for wallet confirmation...`);
 
     try {
-      await ensureBaseSepolia(window.ethereum);
-      const hash = await fn();
-      setTxHash(hash);
-      setStatus("Waiting for Base Sepolia block confirmation...");
-      await publicClient.waitForTransactionReceipt({ hash });
-      setStatus(`${label} confirmed!`);
-      onSuccess?.();
-      await loadProtocolData();
+      if (chainId !== BASE_SEPOLIA_CHAIN_ID) {
+        setStatus("Switching network to Base Sepolia...");
+        await switchChainAsync({ chainId: BASE_SEPOLIA_CHAIN_ID });
+      }
+
+      await sendFn();
+      setStatus(`${label} sent! Waiting for block confirmation...`);
+      onSubmitted?.();
     } catch (err: unknown) {
       const error = err as { shortMessage?: string; message?: string };
-      setStatus(error?.shortMessage || error?.message || "Transaction failed");
-    } finally {
-      setLoading(false);
+      setStatus(error?.shortMessage || error?.message || "Transaction failed.");
     }
   };
 
+  const parsedBuyUsdc = safeParseUnits(buyInput, 6);
+  const estimatedCapvOut =
+    parsedBuyUsdc !== null && price > 0n
+      ? (parsedBuyUsdc * ONE_E18) / price
+      : 0n;
+  const exceedsMaxSupply = supply + estimatedCapvOut > MAX_SUPPLY;
+  const hasEnoughUsdc = parsedBuyUsdc !== null && userUsdc >= parsedBuyUsdc;
+  const needsApproval =
+    parsedBuyUsdc !== null && parsedBuyUsdc > 0n && allowance < parsedBuyUsdc;
+
+  const parsedRedeemCapv = safeParseUnits(redeemInput, 18);
+  const grossRedeemUsdc =
+    parsedRedeemCapv !== null && supply > 0n
+      ? (parsedRedeemCapv * treasury) / supply
+      : 0n;
+  const netRedeemUsdc = grossRedeemUsdc - (grossRedeemUsdc * 100n) / 10_000n;
+  const hasEnoughCapv = parsedRedeemCapv !== null && userCapv >= parsedRedeemCapv;
+
   const handleApprove = () => {
-    if (!account || !parsedBuyUsdc) return;
+    if (!parsedBuyUsdc) return;
     executeTx("Approve USDC", () =>
-      getWalletClient().writeContract({
-        account,
+      writeContractAsync({
         address: TESTNET_USDC_ADDRESS,
         abi: ERC20_ABI,
         functionName: "approve",
@@ -268,12 +234,11 @@ export default function CapVaultDashboard() {
   };
 
   const handleBuy = () => {
-    if (!account || !parsedBuyUsdc) return;
+    if (!parsedBuyUsdc) return;
     executeTx(
       "Buy CAPV",
       () =>
-        getWalletClient().writeContract({
-          account,
+        writeContractAsync({
           address: CAPVAULT_ADDRESS,
           abi: CAPVAULT_ABI,
           functionName: "buy",
@@ -284,12 +249,11 @@ export default function CapVaultDashboard() {
   };
 
   const handleRedeem = () => {
-    if (!account || !parsedRedeemCapv) return;
+    if (!parsedRedeemCapv) return;
     executeTx(
       "Redeem CAPV",
       () =>
-        getWalletClient().writeContract({
-          account,
+        writeContractAsync({
           address: CAPVAULT_ADDRESS,
           abi: CAPVAULT_ABI,
           functionName: "redeem",
@@ -300,10 +264,8 @@ export default function CapVaultDashboard() {
   };
 
   const handleClaim = () => {
-    if (!account) return;
     executeTx("Claim USDC Dividend", () =>
-      getWalletClient().writeContract({
-        account,
+      writeContractAsync({
         address: CAPVAULT_ADDRESS,
         abi: CAPVAULT_ABI,
         functionName: "claimUsdcDividend",
@@ -333,12 +295,12 @@ export default function CapVaultDashboard() {
             <button
               type="button"
               onClick={loadProtocolData}
-              disabled={loading}
+              disabled={isBusy}
               className="px-3 py-2 text-xs font-medium rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 transition disabled:opacity-50"
             >
               Refresh
             </button>
-            {account ? (
+            {isConnected && account ? (
               <div className="flex items-center gap-2 bg-slate-900 border border-slate-800 px-4 py-2 rounded-xl">
                 <span className="w-2 h-2 rounded-full bg-emerald-400" />
                 <span className="text-sm font-mono text-slate-200">
@@ -346,7 +308,7 @@ export default function CapVaultDashboard() {
                 </span>
                 <button
                   type="button"
-                  onClick={() => setAccount(null)}
+                  onClick={() => disconnect()}
                   className="ml-2 text-xs text-rose-400 hover:text-rose-300"
                 >
                   Disconnect
@@ -355,10 +317,11 @@ export default function CapVaultDashboard() {
             ) : (
               <button
                 type="button"
-                onClick={connectWallet}
-                className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 font-semibold text-sm text-white shadow-lg shadow-blue-600/20 transition"
+                onClick={handleConnect}
+                disabled={isConnecting}
+                className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 font-semibold text-sm text-white shadow-lg shadow-blue-600/20 transition disabled:opacity-50"
               >
-                Connect Wallet
+                {isConnecting ? "Connecting..." : "Connect Wallet"}
               </button>
             )}
           </div>
@@ -398,7 +361,7 @@ export default function CapVaultDashboard() {
               <span className="text-sm font-normal text-slate-400">/ 1M</span>
             </p>
             <p className="text-xs text-blue-400 mt-1">
-              {supply >= CAP_SUPPLY
+              {supply >= MAX_SUPPLY
                 ? "Phase 2: Pure USDC Dividends"
                 : "Phase 1: Compounding Growth"}
             </p>
@@ -415,7 +378,7 @@ export default function CapVaultDashboard() {
           </div>
         </section>
 
-        {account && (
+        {isConnected && account && (
           <section className="bg-slate-900/60 border border-slate-800 rounded-2xl p-5 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
             <div>
               <h2 className="text-sm font-semibold text-slate-300">
@@ -443,7 +406,7 @@ export default function CapVaultDashboard() {
             <button
               type="button"
               onClick={handleClaim}
-              disabled={loading}
+              disabled={isBusy}
               className="px-4 py-2.5 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/30 text-emerald-300 text-sm font-medium transition disabled:opacity-50"
             >
               Claim USDC Dividend
@@ -460,12 +423,18 @@ export default function CapVaultDashboard() {
               </p>
             </div>
             <div>
-              <label
-                htmlFor="buy-usdc-input"
-                className="text-xs text-slate-400 block mb-1.5"
-              >
-                Amount (USDC)
-              </label>
+              <div className="flex justify-between text-xs text-slate-400 mb-1.5">
+                <label htmlFor="buy-usdc-input">Amount (USDC)</label>
+                {isConnected && account && (
+                  <button
+                    type="button"
+                    onClick={() => setBuyInput(formatUnits(userUsdc, 6))}
+                    className="text-blue-400 hover:text-blue-300"
+                  >
+                    Max: {formatAmount(userUsdc, 6, 2)}
+                  </button>
+                )}
+              </div>
               <input
                 id="buy-usdc-input"
                 type="text"
@@ -475,18 +444,31 @@ export default function CapVaultDashboard() {
                 onChange={(e) => setBuyInput(e.target.value)}
                 className="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-3 text-white focus:outline-none focus:border-blue-500"
               />
-              {account && parsedBuyUsdc !== null && !hasEnoughUsdc && (
+              {parsedBuyUsdc !== null && (
+                <p className="text-xs text-slate-400 mt-1.5">
+                  Estimated output:{" "}
+                  <span className="text-white font-medium">
+                    ~{formatAmount(estimatedCapvOut, 18, 2)} CAPV
+                  </span>
+                </p>
+              )}
+              {isConnected && account && parsedBuyUsdc !== null && !hasEnoughUsdc && (
                 <p className="text-xs text-rose-400 mt-1">
                   Insufficient USDC balance.
                 </p>
               )}
+              {exceedsMaxSupply && (
+                <p className="text-xs text-rose-400 mt-1">
+                  Exceeds 1,000,000 CAPV hard cap.
+                </p>
+              )}
             </div>
 
-            {!account ? (
+            {!isConnected || !account ? (
               <button
                 type="button"
-                onClick={connectWallet}
-                className="w-full py-3 rounded-xl bg-slate-800 text-slate-300 font-medium text-sm"
+                onClick={handleConnect}
+                className="w-full py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-medium text-sm transition"
               >
                 Connect Wallet to Buy
               </button>
@@ -494,19 +476,24 @@ export default function CapVaultDashboard() {
               <button
                 type="button"
                 onClick={handleApprove}
-                disabled={loading || !hasEnoughUsdc}
+                disabled={isBusy || !hasEnoughUsdc || exceedsMaxSupply}
                 className="w-full py-3 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-semibold text-sm transition disabled:opacity-50"
               >
-                {loading ? "Processing..." : "1. Approve USDC"}
+                {isBusy ? "Processing..." : "1. Approve USDC"}
               </button>
             ) : (
               <button
                 type="button"
                 onClick={handleBuy}
-                disabled={loading || parsedBuyUsdc === null || !hasEnoughUsdc}
+                disabled={
+                  isBusy ||
+                  parsedBuyUsdc === null ||
+                  !hasEnoughUsdc ||
+                  exceedsMaxSupply
+                }
                 className="w-full py-3 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-semibold text-sm transition disabled:opacity-50"
               >
-                {loading ? "Processing..." : "Buy CAPV"}
+                {isBusy ? "Processing..." : "Buy CAPV"}
               </button>
             )}
           </div>
@@ -521,12 +508,18 @@ export default function CapVaultDashboard() {
               </p>
             </div>
             <div>
-              <label
-                htmlFor="redeem-capv-input"
-                className="text-xs text-slate-400 block mb-1.5"
-              >
-                Amount (CAPV)
-              </label>
+              <div className="flex justify-between text-xs text-slate-400 mb-1.5">
+                <label htmlFor="redeem-capv-input">Amount (CAPV)</label>
+                {isConnected && account && (
+                  <button
+                    type="button"
+                    onClick={() => setRedeemInput(formatUnits(userCapv, 18))}
+                    className="text-blue-400 hover:text-blue-300"
+                  >
+                    Max: {formatAmount(userCapv, 18, 2)}
+                  </button>
+                )}
+              </div>
               <input
                 id="redeem-capv-input"
                 type="text"
@@ -536,18 +529,26 @@ export default function CapVaultDashboard() {
                 onChange={(e) => setRedeemInput(e.target.value)}
                 className="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-3 text-white focus:outline-none focus:border-blue-500"
               />
-              {account && parsedRedeemCapv !== null && !hasEnoughCapv && (
+              {parsedRedeemCapv !== null && (
+                <p className="text-xs text-slate-400 mt-1.5">
+                  Estimated net payout (after 1% fee):{" "}
+                  <span className="text-emerald-400 font-medium">
+                    ~{formatAmount(netRedeemUsdc, 6, 4)} USDC
+                  </span>
+                </p>
+              )}
+              {isConnected && account && parsedRedeemCapv !== null && !hasEnoughCapv && (
                 <p className="text-xs text-rose-400 mt-1">
                   Insufficient CAPV balance.
                 </p>
               )}
             </div>
 
-            {!account ? (
+            {!isConnected || !account ? (
               <button
                 type="button"
-                onClick={connectWallet}
-                className="w-full py-3 rounded-xl bg-slate-800 text-slate-300 font-medium text-sm"
+                onClick={handleConnect}
+                className="w-full py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-medium text-sm transition"
               >
                 Connect Wallet to Redeem
               </button>
@@ -555,10 +556,10 @@ export default function CapVaultDashboard() {
               <button
                 type="button"
                 onClick={handleRedeem}
-                disabled={loading || parsedRedeemCapv === null || !hasEnoughCapv}
+                disabled={isBusy || parsedRedeemCapv === null || !hasEnoughCapv}
                 className="w-full py-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-white font-semibold text-sm transition disabled:opacity-50"
               >
-                {loading ? "Processing..." : "Redeem for USDC"}
+                {isBusy ? "Processing..." : "Redeem for USDC"}
               </button>
             )}
           </div>
